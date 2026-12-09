@@ -2035,26 +2035,91 @@ function PageTracker({ notify }) {
   );
 }
 
+//  BORRADOR LOCAL de los formularios de stock
+//  Lo que se va cargando se guarda solo en ESTE dispositivo (localStorage), sin pasar por la
+//  base de datos: sirve aunque no haya señal y no se pierde si se cierra la pestaña o se
+//  cambia de pantalla. Es del dispositivo/navegador: no se ve desde otro equipo. Se borra
+//  cuando el registro se guarda de verdad.
+const claveBorradorLocal = (userEmail, ...partes) => ["viveres", "borrador", "v1", userEmail || "anon", ...partes].join(":");
+function leerBorradorLocal(clave) {
+  try { const raw = localStorage.getItem(clave); return raw ? JSON.parse(raw) : null; } catch { return null; }
+}
+function escribirBorradorLocal(clave, datos) {
+  try { localStorage.setItem(clave, JSON.stringify({ ...datos, guardadoEn: new Date().toISOString() })); return true; } catch { return false; }
+}
+function borrarBorradorLocal(clave) {
+  try { localStorage.removeItem(clave); } catch { /* sin acceso a localStorage */ }
+}
+const fmtBorradorLocal = (iso) => {
+  const d = iso ? new Date(iso) : null;
+  return d && !isNaN(d) ? d.toLocaleString("es-AR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+};
+function useBorradorLocal(clave, valores, activo) {
+  const [guardadoEn, setGuardadoEn] = useState(null);
+  const texto = JSON.stringify(valores);
+  const pendiente = useRef(null); // lo que falta escribir (se escribe a los 700 ms o al desmontar)
+  const cerrado = useRef(false);  // el registro ya se guardó de verdad: no volver a crear el borrador
+  useEffect(() => {
+    if (!clave || !activo || cerrado.current) { pendiente.current = null; return; }
+    pendiente.current = { clave, texto };
+    const t = setTimeout(() => {
+      if (cerrado.current) return;
+      if (escribirBorradorLocal(clave, JSON.parse(texto))) { pendiente.current = null; setGuardadoEn(new Date()); }
+    }, 700);
+    return () => clearTimeout(t);
+  }, [clave, texto, activo]);
+  // Si se cambia de pantalla justo después de tipear, se escribe lo pendiente antes de irse.
+  useEffect(() => () => {
+    const p = pendiente.current;
+    if (p && !cerrado.current) escribirBorradorLocal(p.clave, JSON.parse(p.texto));
+  }, []);
+  return {
+    guardadoEn,
+    finalizar: () => { cerrado.current = true; pendiente.current = null; if (clave) borrarBorradorLocal(clave); },
+    descartar: () => { pendiente.current = null; setGuardadoEn(null); if (clave) borrarBorradorLocal(clave); },
+  };
+}
+
 //  FORM: STOCK VUELTA A PUERTO
-function FormStockVuelta({ catalogoInicial, solicitantes = [], onSave, onCancel, notify }) {
+function FormStockVuelta({ catalogoInicial, solicitantes = [], claveBorrador, onSave, onCancel, notify }) {
   const [catalogo] = useState(catalogoInicial || []);
   const [saving, setSaving] = useState(false);
-  const [cabecera, setCabecera] = useState({
+  const borradorRef = useRef(undefined);
+  if (borradorRef.current === undefined) borradorRef.current = claveBorrador ? leerBorradorLocal(claveBorrador) : null;
+  const borrador = borradorRef.current;
+  const cabeceraVacia = () => ({
     base_buque: "",
     solicitado_por: "",
     fecha: new Date().toISOString().split("T")[0],
     observaciones: "",
   });
-  const [items, setItems] = useState(() => catalogo.map(c => ({
+  const itemsVacios = () => catalogo.map(c => ({
     catalogo_id: c.id,
     descripcion: c.descripcion,
     categoria: c.categoria,
     temperatura: c.temperatura || "",
     unidad: c.unidad || "Unidad",
     stock: "",
-  })));
+  }));
+  const [cabecera, setCabecera] = useState(() => {
+    const b = borrador?.cabecera || {};
+    // El solicitante solo se recupera si sigue en la lista habilitada.
+    return { ...cabeceraVacia(), ...b, solicitado_por: solicitantes.some(s => s.nombre === b.solicitado_por) ? b.solicitado_por : "" };
+  });
+  const [items, setItems] = useState(() => itemsVacios().map(it => ({ ...it, stock: borrador?.cantidades?.[it.catalogo_id] ?? "" })));
+  const [recuperado, setRecuperado] = useState(() => (borrador && Object.keys(borrador.cantidades || {}).length > 0 ? borrador.guardadoEn || "" : null));
   const [filtroCateg, setFiltroCateg] = useState("");
   const [busqueda, setBusqueda] = useState("");
+
+  const cantidadesCargadas = Object.fromEntries(items.filter(it => it.stock !== "" && it.stock != null).map(it => [it.catalogo_id, it.stock]));
+  const local = useBorradorLocal(claveBorrador, { cabecera, cantidades: cantidadesCargadas }, Object.keys(cantidadesCargadas).length > 0);
+  const empezarDeCero = () => {
+    if (!window.confirm("¿Descartar lo que habías cargado y empezar de cero?")) return;
+    local.descartar();
+    setCabecera(cabeceraVacia());
+    setItems(itemsVacios());
+    setRecuperado(null);
+  };
 
   const setCab = (k, v) => setCabecera(c => ({ ...c, [k]: v }));
   const setStock = (id, v) => setItems(prev => prev.map(it => it.catalogo_id === id ? { ...it, stock: v } : it));
@@ -2084,9 +2149,11 @@ function FormStockVuelta({ catalogoInicial, solicitantes = [], onSave, onCancel,
           stock: parseFloat(it.stock) || 0,
         }));
       if (itemsAGuardar.length === 0) { alert("Cargá el stock de al menos un ítem"); setSaving(false); return; }
-      await onSave(cabecera, itemsAGuardar);
+      // El borrador local se borra recién cuando la base confirma el guardado (lo llama onSave).
+      await onSave(cabecera, itemsAGuardar, local.finalizar);
     } catch (e) {
-      notify("Error: " + e.message, "error");
+      // Si falla (por ejemplo sin señal) el borrador local queda: no se pierde nada.
+      notify("Error: " + e.message + (completados > 0 ?" — lo que cargaste sigue guardado en este dispositivo." : ""), "error");
     } finally {
       setSaving(false);
     }
@@ -2094,6 +2161,14 @@ function FormStockVuelta({ catalogoInicial, solicitantes = [], onSave, onCancel,
 
   return (
     <div>
+      {recuperado !== null && (
+        <div className="info-box accent mb12" style={{ fontSize: 12, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <span style={{ flex: 1, minWidth: 220 }}>
+            Recuperamos lo que habías cargado{recuperado ? ` (guardado ${fmtBorradorLocal(recuperado)})` : ""}: {completados} ítem{completados !== 1 ? "s" : ""} con stock. Seguí desde donde quedaste.
+          </span>
+          <button className="btn btn-ghost btn-sm" onClick={empezarDeCero}>Descartar y empezar de cero</button>
+        </div>
+      )}
       <div className="card">
         <div className="card-title">Datos de la vuelta a puerto</div>
         <div className="form-grid-3">
@@ -2171,8 +2246,13 @@ function FormStockVuelta({ catalogoInicial, solicitantes = [], onSave, onCancel,
         </div>
       </div>
 
-      <div className="form-footer-actions" style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-        <button className="btn btn-ghost" onClick={onCancel}>Cancelar</button>
+      <div className="form-footer-actions" style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <span style={{ marginRight: "auto", fontSize: 11, color: local.guardadoEn ? "var(--accent2)" : "var(--muted)" }}>
+          {local.guardadoEn
+            ? `✓ Borrador guardado en este dispositivo ${local.guardadoEn.toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" })}`
+            : completados > 0 ? "Guardando borrador…" : "Lo que cargues se va guardando solo"}
+        </span>
+        <button className="btn btn-ghost" onClick={onCancel}>{completados > 0 ? "Salir (queda guardado)" : "Cancelar"}</button>
         <button className="btn btn-primary" onClick={handleGuardar} disabled={saving}>{saving ? "Guardando..." : "Guardar registro"}</button>
       </div>
     </div>
@@ -2319,8 +2399,13 @@ function PageStockVuelta({ notify, userEmail }) {
 
   useEffect(() => { load(); }, [load]);
 
-  const handleGuardar = async (cabecera, items) => {
+  const claveBorrador = claveBorradorLocal(userEmail, "stock-vuelta");
+  // Se vuelve a leer cada vez que se entra o se sale del formulario.
+  const borradorPendiente = useMemo(() => (mostrarForm ? null : leerBorradorLocal(claveBorrador)), [mostrarForm, claveBorrador]);
+
+  const handleGuardar = async (cabecera, items, finalizarBorrador) => {
     await api.crearStockVuelta(cabecera, items);
+    finalizarBorrador?.();
     notify("Stock a la vuelta a puerto guardado", "success");
     setMostrarForm(false);
     load();
@@ -2348,6 +2433,7 @@ function PageStockVuelta({ notify, userEmail }) {
       <FormStockVuelta
         catalogoInicial={catalogo}
         solicitantes={solicitantes}
+        claveBorrador={claveBorrador}
         onSave={handleGuardar}
         onCancel={() => setMostrarForm(false)}
         notify={notify}
@@ -2357,6 +2443,14 @@ function PageStockVuelta({ notify, userEmail }) {
 
   return (
     <div>
+      {borradorPendiente && Object.keys(borradorPendiente.cantidades || {}).length > 0 && (
+        <div className="info-box accent mb12" style={{ fontSize: 12, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <span style={{ flex: 1, minWidth: 220 }}>
+            Tenés un registro sin terminar{borradorPendiente.cabecera?.base_buque ? ` (${borradorPendiente.cabecera.base_buque})` : ""} con {Object.keys(borradorPendiente.cantidades).length} ítems cargados · guardado {fmtBorradorLocal(borradorPendiente.guardadoEn)}.
+          </span>
+          <button className="btn btn-primary btn-sm" onClick={() => setMostrarForm(true)} disabled={loading || catalogo.length === 0}>Continuar cargando</button>
+        </div>
+      )}
       <div className="filter-row mb12">
         <select className="filter-select" value={filtroBase} onChange={e => setFiltroBase(e.target.value)}>
           <option value="">Todos los barcos</option>
@@ -2426,13 +2520,20 @@ function PageStockVuelta({ notify, userEmail }) {
 // puerto" del barco (usa el stock verificado si Nicolás lo cargó, si no el
 // stock original) menos todo lo consumido desde esa fecha, y resta lo que
 // se cargue hoy.
-function FormMovimientoStock({ base, baseline, catalogoFallback, consumidoPrevio, solicitantes = [], onSave, onCancel, notify }) {
+function FormMovimientoStock({ base, baseline, catalogoFallback, consumidoPrevio, solicitantes = [], claveBorrador, onSave, onCancel, notify }) {
   const [saving, setSaving] = useState(false);
-  const [cabecera, setCabecera] = useState({
+  const borradorRef = useRef(undefined);
+  if (borradorRef.current === undefined) borradorRef.current = claveBorrador ? leerBorradorLocal(claveBorrador) : null;
+  const borrador = borradorRef.current;
+  const cabeceraVacia = () => ({
     base_buque: base,
     registrado_por: "",
     fecha: new Date().toISOString().split("T")[0],
     observaciones: "",
+  });
+  const [cabecera, setCabecera] = useState(() => {
+    const b = borrador?.cabecera || {};
+    return { ...cabeceraVacia(), ...b, base_buque: base, registrado_por: solicitantes.some(s => s.nombre === b.registrado_por) ? b.registrado_por : "" };
   });
   // Sin un registro de "vuelta a puerto" no hay foto de stock de la que partir
   // (pasa seguido en navegación) — en ese caso se arma la lista desde el
@@ -2441,7 +2542,7 @@ function FormMovimientoStock({ base, baseline, catalogoFallback, consumidoPrevio
     catalogo_id: c.id, descripcion: c.descripcion, categoria: c.categoria,
     unidad_analisis: c.unidad_analisis || c.unidad, stock: 0, stock_verificado: null,
   }));
-  const [items, setItems] = useState(() => stockBase.map(it => {
+  const itemsVacios = () => stockBase.map(it => {
     const previo = consumidoPrevio[it.catalogo_id] || 0;
     const partida = it.stock_verificado != null ? it.stock_verificado : it.stock;
     return {
@@ -2452,9 +2553,21 @@ function FormMovimientoStock({ base, baseline, catalogoFallback, consumidoPrevio
       stockActual: Math.max(0, (partida || 0) - previo),
       consumido: "",
     };
-  }));
+  });
+  const [items, setItems] = useState(() => itemsVacios().map(it => ({ ...it, consumido: borrador?.cantidades?.[it.catalogo_id] ?? "" })));
+  const [recuperado, setRecuperado] = useState(() => (borrador && Object.keys(borrador.cantidades || {}).length > 0 ? borrador.guardadoEn || "" : null));
   const [filtroCateg, setFiltroCateg] = useState("");
   const [busqueda, setBusqueda] = useState("");
+
+  const cantidadesCargadas = Object.fromEntries(items.filter(it => it.consumido !== "" && it.consumido != null).map(it => [it.catalogo_id, it.consumido]));
+  const local = useBorradorLocal(claveBorrador, { cabecera, cantidades: cantidadesCargadas }, Object.keys(cantidadesCargadas).length > 0);
+  const empezarDeCero = () => {
+    if (!window.confirm("¿Descartar lo que habías cargado y empezar de cero?")) return;
+    local.descartar();
+    setCabecera(cabeceraVacia());
+    setItems(itemsVacios());
+    setRecuperado(null);
+  };
 
   const setCab = (k, v) => setCabecera(c => ({ ...c, [k]: v }));
   const setConsumido = (id, v) => setItems(prev => prev.map(it => it.catalogo_id === id ? { ...it, consumido: v } : it));
@@ -2484,9 +2597,11 @@ function FormMovimientoStock({ base, baseline, catalogoFallback, consumidoPrevio
           cantidad_consumida: parseFloat(it.consumido) || 0,
         }));
       if (itemsAGuardar.length === 0) { alert("Cargá el consumo de al menos un ítem"); setSaving(false); return; }
-      await onSave(cabecera, itemsAGuardar);
+      // El borrador local se borra recién cuando la base confirma el guardado (lo llama onSave).
+      await onSave(cabecera, itemsAGuardar, local.finalizar);
     } catch (e) {
-      notify("Error: " + e.message, "error");
+      // Si falla (por ejemplo sin señal) el borrador local queda: no se pierde nada.
+      notify("Error: " + e.message + (Object.keys(cantidadesCargadas).length > 0 ? " — lo que cargaste sigue guardado en este dispositivo." : ""), "error");
     } finally {
       setSaving(false);
     }
@@ -2494,6 +2609,14 @@ function FormMovimientoStock({ base, baseline, catalogoFallback, consumidoPrevio
 
   return (
     <div>
+      {recuperado !== null && (
+        <div className="info-box accent mb12" style={{ fontSize: 12, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <span style={{ flex: 1, minWidth: 220 }}>
+            Recuperamos lo que habías cargado{recuperado ? ` (guardado ${fmtBorradorLocal(recuperado)})` : ""}: {Object.keys(cantidadesCargadas).length} ítem{Object.keys(cantidadesCargadas).length !== 1 ? "s" : ""}. Seguí desde donde quedaste.
+          </span>
+          <button className="btn btn-ghost btn-sm" onClick={empezarDeCero}>Descartar y empezar de cero</button>
+        </div>
+      )}
       <div className="card">
         <div className="card-title">Consumo de hoy — {base}</div>
         <div className="form-grid-3">
@@ -2567,8 +2690,13 @@ function FormMovimientoStock({ base, baseline, catalogoFallback, consumidoPrevio
         </div>
       </div>
 
-      <div className="form-footer-actions" style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-        <button className="btn btn-ghost" onClick={onCancel}>Cancelar</button>
+      <div className="form-footer-actions" style={{ display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+        <span style={{ marginRight: "auto", fontSize: 11, color: local.guardadoEn ? "var(--accent2)" : "var(--muted)" }}>
+          {local.guardadoEn
+            ? `✓ Borrador guardado en este dispositivo ${local.guardadoEn.toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" })}`
+            : Object.keys(cantidadesCargadas).length > 0 ? "Guardando borrador…" : "Lo que cargues se va guardando solo"}
+        </span>
+        <button className="btn btn-ghost" onClick={onCancel}>{Object.keys(cantidadesCargadas).length > 0 ? "Salir (queda guardado)" : "Cancelar"}</button>
         <button className="btn btn-primary" onClick={handleGuardar} disabled={saving}>{saving ? "Guardando..." : "Guardar consumo del día"}</button>
       </div>
     </div>
@@ -2661,8 +2789,13 @@ function PageMovimientoStock({ notify, userEmail, permitirSinBaseline = false })
     return acc;
   }, [movimientos, baseElegida, baseline]);
 
-  const handleGuardar = async (cabecera, items) => {
+  // Un borrador por barco y por pestaña (en puerto / en navegación).
+  const claveBorrador = baseElegida ? claveBorradorLocal(userEmail, "movimiento", permitirSinBaseline ? "navegacion" : "puerto", baseElegida) : null;
+  const borradorPendiente = useMemo(() => (mostrarForm || !claveBorrador ? null : leerBorradorLocal(claveBorrador)), [mostrarForm, claveBorrador]);
+
+  const handleGuardar = async (cabecera, items, finalizarBorrador) => {
     await api.crearMovimientoStock(cabecera, items);
+    finalizarBorrador?.();
     notify("Consumo del día guardado", "success");
     setMostrarForm(false);
     load();
@@ -2692,6 +2825,7 @@ function PageMovimientoStock({ notify, userEmail, permitirSinBaseline = false })
         catalogoFallback={!baseline ? catalogo : undefined}
         consumidoPrevio={consumidoPrevio}
         solicitantes={solicitantes}
+        claveBorrador={claveBorrador}
         onSave={handleGuardar}
         onCancel={() => setMostrarForm(false)}
         notify={notify}
@@ -2701,6 +2835,14 @@ function PageMovimientoStock({ notify, userEmail, permitirSinBaseline = false })
 
   return (
     <div>
+      {borradorPendiente && Object.keys(borradorPendiente.cantidades || {}).length > 0 && (
+        <div className="info-box accent mb12" style={{ fontSize: 12, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          <span style={{ flex: 1, minWidth: 220 }}>
+            Tenés un consumo sin terminar de {baseElegida} con {Object.keys(borradorPendiente.cantidades).length} ítems cargados · guardado {fmtBorradorLocal(borradorPendiente.guardadoEn)}.
+          </span>
+          <button className="btn btn-primary btn-sm" onClick={() => setMostrarForm(true)} disabled={loading || (!baseline && !permitirSinBaseline)}>Continuar cargando</button>
+        </div>
+      )}
       <div className="filter-row mb12">
         <select className="filter-select" value={baseElegida} onChange={e => setBaseElegida(e.target.value)}>
           <option value="">Elegí un barco...</option>

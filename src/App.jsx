@@ -123,6 +123,45 @@ const api = {
       if (errIns) throw errIns;
     }
   },
+  // Guardado progresivo del pedido de un barco: la primera vez crea el borrador,
+  // las siguientes actualiza ESE mismo pedido (no crea otro) y le reemplaza los ítems.
+  // Mientras se va cargando siempre queda como "borrador" -- el comprador no lo ve.
+  // Recién cuando status === "enviado" y ya están guardados los ítems se pasa a
+  // "enviado", así nunca le llega al comprador un pedido a medio guardar.
+  async guardarPedido(pedidoId, cabecera, items) {
+    const { proyecto, status, ...resto } = cabecera;
+    const datos = { ...resto, fecha_pedido: resto.fecha_pedido || null, fecha_necesaria: resto.fecha_necesaria || null, status: "borrador" };
+    let pedido;
+    if (!pedidoId) {
+      const { data, error } = await supabase.from("viveres_pedidos").insert([datos]).select().single();
+      if (error) throw error;
+      pedido = data;
+    } else {
+      // Solo se puede seguir editando mientras siga siendo borrador: si ya se envió o
+      // se aprobó (desde otra pestaña, otro dispositivo), no se lo pisa.
+      const { data, error } = await supabase.from("viveres_pedidos")
+        .update({ ...datos, updated_at: new Date().toISOString() })
+        .eq("id", pedidoId).eq("status", "borrador").select().maybeSingle();
+      if (error) throw error;
+      if (!data) throw new Error("Este pedido ya no es un borrador (se envió o cambió de estado), no se puede seguir editando.");
+      pedido = data;
+    }
+    try {
+      await api.actualizarItems(pedido.id, items);
+    } catch (e) {
+      e.pedidoId = pedido.id; // el borrador ya existe: el formulario lo retoma en el próximo guardado
+      throw e;
+    }
+    if (status === "enviado") {
+      const { data, error } = await supabase.from("viveres_pedidos")
+        .update({ status: "enviado", updated_at: new Date().toISOString() })
+        .eq("id", pedido.id).eq("status", "borrador").select().maybeSingle();
+      if (error) { error.pedidoId = pedido.id; throw error; }
+      if (!data) { const e = new Error("No se pudo enviar el pedido: cambió de estado mientras se guardaba."); e.pedidoId = pedido.id; throw e; }
+      pedido = data;
+    }
+    return pedido;
+  },
   async eliminarPedido(id) {
     const { error: errItems } = await supabase.from("viveres_pedido_items").delete().eq("pedido_id", id);
     if (errItems) throw errItems;
@@ -538,6 +577,28 @@ tr.click:hover td{background:var(--surface2);cursor:pointer}
 .req-row-actions{display:flex;flex-direction:row;gap:8px;margin-top:12px;padding-top:12px;border-top:1px solid var(--border);justify-content:flex-end}
 .cotiz-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-bottom:16px}
 
+/*  FORMULARIO DE PEDIDO · estilos que se habían perdido en una subida vieja de archivos
+    (sin ellos la barra de acciones del paso 2 quedaba como texto blanco sobre fondo
+    blanco y "Guardar borrador" no se veía).  */
+.form-footer-actions{display:flex;gap:8px;align-items:center;justify-content:flex-end;flex-wrap:wrap;border-top:1px solid var(--border);padding-top:14px;margin-top:16px}
+.form-footer-actions .fab-status{margin-right:auto}
+.fixed-action-bar{position:fixed;bottom:0;left:248px;right:0;background:var(--nav);border-top:3px solid var(--nav-active-accent);padding:12px 28px;display:flex;align-items:center;gap:16px;z-index:50}
+.shell.is-collapsed .fixed-action-bar{left:68px}
+.fab-info{flex:1;min-width:0}
+.fab-actions{display:flex;align-items:center;gap:10px;flex-shrink:0}
+.fab-status{font-family:var(--mono);font-size:11px;letter-spacing:.04em}
+.fixed-action-bar .fab-status{color:rgba(255,255,255,.72)}
+.fab-status.sucio{color:var(--warn);font-weight:600}
+.fixed-action-bar .fab-status.sucio{color:#FBBC05}
+.fab-status.ok{color:var(--accent2)}
+.fixed-action-bar .fab-status.ok{color:#8FE3C5}
+.has-fab{margin-bottom:90px}
+.manual-grid-3{display:grid;grid-template-columns:1fr 1fr 2fr;gap:10px;margin-bottom:10px}
+.manual-grid-5{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;align-items:end}
+.manual-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;padding:40px 20px;gap:16px;background:var(--surface2);border:2px dashed var(--border);border-radius:var(--r2);text-align:center}
+.dieta-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.dieta-chip{border-radius:var(--r);padding:5px 8px;display:flex;justify-content:space-between;align-items:center}
+
 /*  MOBILE  */
 @media (max-width: 768px) {
   .app { flex-direction: column; }
@@ -581,6 +642,22 @@ tr.click:hover td{background:var(--surface2);cursor:pointer}
   .filter-row .btn{width:100%}
   .form-footer-actions{flex-direction:column !important;align-items:stretch !important}
   .form-footer-actions .btn{width:100%}
+  .form-footer-actions .fab-status{margin-right:0;order:-5}
+  .form-footer-actions .fab-save{order:-3}
+  .form-footer-actions .btn-primary{order:-2}
+  .shell .fixed-action-bar,.shell.is-collapsed .fixed-action-bar{left:0;bottom:64px;padding:10px 14px;gap:0}
+  .fab-info{display:none}
+  .fab-actions{display:grid;grid-template-columns:1fr 1fr;grid-template-areas:"back status" "save send";gap:8px;width:100%}
+  .fab-actions .fab-count{display:none}
+  .fab-actions .fab-back{grid-area:back;justify-self:start;height:36px}
+  .fab-actions .fab-status{grid-area:status;justify-self:end;text-align:right}
+  .fab-actions .fab-save{grid-area:save}
+  .fab-actions .fab-send{grid-area:send}
+  .fab-actions .fab-save,.fab-actions .fab-send{width:100%;white-space:normal;height:auto;min-height:44px;padding:6px 8px;line-height:1.15;justify-content:center}
+  .has-fab{margin-bottom:150px}
+  .manual-grid-3{grid-template-columns:1fr}
+  .manual-grid-5{grid-template-columns:1fr 1fr}
+  .dieta-grid{grid-template-columns:1fr}
   .cotiz-grid{grid-template-columns:1fr !important}
   .req-row .flex-between{flex-direction:column;align-items:flex-start;gap:10px}
   .req-row .flex-between > .flex-gap:last-child{width:100%;flex-direction:column;gap:8px}
@@ -744,10 +821,18 @@ function exportarParaProveedor(pedido, items) {
 }
 
 //  FORM PEDIDO 
-function FormPedido({ pedidoInicial, catalogoInicial, parametros, solicitantes = [], stockVuelta = [], onSave, onCancel, notify }) {
-  const [step, setStep] = useState(1);
+function FormPedido({ pedidoInicial, catalogoInicial, parametros, solicitantes = [], stockVuelta = [], onSave, onCancel, onDirtyChange, notify }) {
+  // Si se retoma un borrador, ya están cargados los datos del encabezado: se abre
+  // directo en la tabla de ítems (con "← Volver" se pueden editar).
+  const [step, setStep] = useState(pedidoInicial ? 2 : 1);
   const [catalogo] = useState(catalogoInicial || []);
-  const [saving, setSaving] = useState(false);
+  const [saving, setSaving] = useState(false); // false | "borrador" | "enviado"
+  const guardandoRef = useRef(false);
+  const [pedidoId, setPedidoId] = useState(pedidoInicial?.id || null);
+  const [ultimoGuardado, setUltimoGuardado] = useState(() => {
+    const d = pedidoInicial?.updated_at ? new Date(pedidoInicial.updated_at) : null;
+    return d && !isNaN(d) ? d : null;
+  });
   const [cabecera, setCabecera] = useState({
     empresa: "Parana Logistica", base_buque: pedidoInicial?.base_buque || "",
     pax: pedidoInicial?.pax || 12, dias: pedidoInicial?.dias || 15,
@@ -765,7 +850,12 @@ function FormPedido({ pedidoInicial, catalogoInicial, parametros, solicitantes =
   });
   const [itemsManuales, setItemsManuales] = useState(() => {
     if (!pedidoInicial?.viveres_pedido_items) return [];
-    return pedidoInicial.viveres_pedido_items.filter(it => !it.catalogo_id).map(it => ({ ...it, id: it.id || `m_${Date.now()}_${Math.random()}` }));
+    // Además de los ítems de ingreso manual, entran acá los del borrador cuyo artículo
+    // ya no está activo en el catálogo: así no se pierden al volver a guardar.
+    const idsCatalogo = new Set(catalogo.map(c => c.id));
+    return pedidoInicial.viveres_pedido_items
+      .filter(it => !it.catalogo_id || !idsCatalogo.has(it.catalogo_id))
+      .map(it => ({ ...it, id: it.id || `m_${Date.now()}_${Math.random()}` }));
   });
   const [filtroCateg, setFiltroCateg] = useState("");
   const [filtroTemp, setFiltroTemp] = useState("");
@@ -813,14 +903,67 @@ function FormPedido({ pedidoInicial, catalogoInicial, parametros, solicitantes =
     return true;
   });
 
+  // "Cambios sin guardar": se compara lo que hay en pantalla contra lo último guardado.
+  const snapshot = useMemo(() => JSON.stringify([
+    cabecera,
+    items.filter(it => it.cantidad_pedida > 0 || it.stock_actual > 0).map(it => [it.catalogo_id, it.cantidad_pedida, it.stock_actual]),
+    itemsManuales,
+  ]), [cabecera, items, itemsManuales]);
+  const baseSnap = useRef(null);
+  if (baseSnap.current === null) baseSnap.current = snapshot;
+  const sucio = snapshot !== baseSnap.current;
+
+  // El callback se guarda en una ref: así el efecto solo corre cuando cambia `sucio`,
+  // aunque quien lo pasa le cambie la identidad en cada render.
+  const onDirtyRef = useRef(onDirtyChange);
+  useEffect(() => { onDirtyRef.current = onDirtyChange; });
+  useEffect(() => { if (onDirtyRef.current) onDirtyRef.current(sucio); }, [sucio]);
+  useEffect(() => () => { if (onDirtyRef.current) onDirtyRef.current(false); }, []);
+  useEffect(() => {
+    if (!sucio) return;
+    const avisar = (e) => { e.preventDefault(); e.returnValue = ""; };
+    window.addEventListener("beforeunload", avisar);
+    return () => window.removeEventListener("beforeunload", avisar);
+  }, [sucio]);
+
+  const horaGuardado = ultimoGuardado ? ultimoGuardado.toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit" }) : null;
+  const estadoGuardado = sucio
+    ? { texto: "● Cambios sin guardar", clase: "sucio" }
+    : pedidoId
+      ? { texto: `✓ Guardado${horaGuardado ? " " + horaGuardado : ""}`, clase: "ok" }
+      : { texto: "Todavía sin guardar", clase: "" };
+
+  const salir = () => {
+    if (sucio && !window.confirm("Tenés cambios sin guardar. ¿Salir igual y perderlos?")) return;
+    onCancel();
+  };
+
+  // "borrador": guarda y se queda en el formulario para seguir cargando.
+  // "enviado": guarda todo y recién ahí lo manda al comprador.
   const handleGuardar = async (status = "borrador") => {
-    if (!cabecera.base_buque || !cabecera.solicitado_por) { alert("Completá Base/Buque y Solicitado por"); return; }
-    setSaving(true);
+    if (guardandoRef.current) return;
+    if (!cabecera.base_buque || !cabecera.solicitado_por) { alert("Completá Base/Buque y Solicitado por para poder guardar"); return; }
+    if (status === "enviado") {
+      if (itemsConPedido.length === 0) { alert("Cargá al menos un ítem antes de enviar el pedido"); return; }
+      if (!window.confirm("¿Enviar el pedido al comprador?\n\nUna vez enviado ya no vas a poder editarlo.")) return;
+    }
+    guardandoRef.current = true;
+    setSaving(status);
+    const snapAlGuardar = snapshot;
     try {
       const itemsAGuardar = [...items.filter(it => it.cantidad_pedida > 0 || it.stock_actual > 0), ...itemsManuales.filter(it => it.descripcion.trim() && (it.cantidad_pedida > 0 || it.stock_actual > 0))].map(({ id: _id, ...rest }) => rest);
-      await onSave({ ...cabecera, status }, itemsAGuardar, status);
-    } catch (e) { notify("Error: " + e.message, "error"); }
-    finally { setSaving(false); }
+      const guardado = await onSave({ ...cabecera, status }, itemsAGuardar, pedidoId);
+      if (guardado?.id) setPedidoId(guardado.id);
+      baseSnap.current = snapAlGuardar;
+      setUltimoGuardado(new Date());
+      if (status === "borrador") notify("Borrador guardado. Podés seguir cargando; también lo encontrás en Historial.", "success");
+    } catch (e) {
+      if (e.pedidoId) setPedidoId(e.pedidoId);
+      notify("No se pudo guardar: " + e.message, "error");
+    } finally {
+      guardandoRef.current = false;
+      setSaving(false);
+    }
   };
 
   if (step === 1) return (
@@ -855,8 +998,15 @@ function FormPedido({ pedidoInicial, catalogoInicial, parametros, solicitantes =
           Hay un registro de <strong>stock a la vuelta a puerto</strong> del <strong>{fmtDate(registroStockVuelta.fecha)}</strong> para {cabecera.base_buque}. Se va a usar como stock a bordo inicial en el paso siguiente (podés editarlo ítem por ítem).
         </div>
       )}
+      <div className="info-box mt12" style={{ fontSize: 12 }}>
+        {pedidoId
+          ? "Este pedido está guardado como borrador: el comprador todavía no lo ve. Podés seguir cargando y guardar las veces que quieras; cuando esté todo listo, lo enviás al comprador."
+          : "Podés guardar un borrador en cualquier momento (con Base/Buque y Solicitado por completos) y retomarlo después desde Historial. El comprador no ve nada hasta que lo envíes."}
+      </div>
       <div className="form-footer-actions mt16">
-        <button className="btn btn-ghost" onClick={onCancel}>Cancelar</button>
+        <span className={`fab-status ${estadoGuardado.clase}`}>{estadoGuardado.texto}</span>
+        <button className="btn btn-ghost" onClick={salir}>{pedidoId ? "Salir" : "Cancelar"}</button>
+        <button className="btn btn-ghost fab-save" onClick={() => handleGuardar("borrador")} disabled={!!saving}>{saving === "borrador" ? "Guardando..." : "Guardar borrador"}</button>
         <button className="btn btn-primary" onClick={() => { if (!cabecera.base_buque || !cabecera.solicitado_por) { alert("Completá Base/Buque y Solicitado por"); return; } setStep(2); }}>Continuar → Cargar ítems</button>
       </div>
     </div>
@@ -864,6 +1014,11 @@ function FormPedido({ pedidoInicial, catalogoInicial, parametros, solicitantes =
 
   return (
     <div>
+      {pedidoId && (
+        <div className="info-box accent mb12" style={{ fontSize: 12 }}>
+          Este pedido está guardado como <strong>borrador</strong>: el comprador todavía no lo ve. Cargá lo que falte, guardá cuando quieras con <strong>Guardar borrador</strong>, y cuando esté todo listo tocá <strong>Enviar al comprador</strong>.
+        </div>
+      )}
       <div className="form-grid" style={{ marginBottom: 16 }}>
         <div className="card" style={{ margin: 0 }}>
           <div className="card-title">Datos del pedido</div>
@@ -904,7 +1059,7 @@ function FormPedido({ pedidoInicial, catalogoInicial, parametros, solicitantes =
       </div>
 
       {filtroCateg === "__manual__" ? (
-        <div style={{ marginBottom: 90 }}>
+        <div className="has-fab">
           <div className="info-box accent mb12" style={{ fontSize: 11 }}>Agregá productos que no están en el catálogo.</div>
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
             <button className="btn btn-primary" onClick={() => setItemsManuales([...itemsManuales, blankManual()])}>+ Agregar ítem manual</button>
@@ -959,7 +1114,7 @@ function FormPedido({ pedidoInicial, catalogoInicial, parametros, solicitantes =
             {(filtroTemp || busqueda) && <button className="btn btn-ghost btn-sm" onClick={() => { setFiltroTemp(""); setBusqueda(""); }}>✕</button>}
             <span style={{ marginLeft: "auto", fontFamily: "var(--mono)", fontSize: 11, color: "var(--muted)" }}>{itemsFiltrados.length} visibles</span>
           </div>
-          <div className="card" style={{ padding: 0, overflow: "hidden", marginBottom: 90 }}>
+          <div className="card has-fab" style={{ padding: 0, overflow: "hidden" }}>
             <div className="table-wrap">
               <table className="tracker-table">
                 <thead><tr><th>Temp.</th><th>Categoría</th><th>Descripción</th><th>Unidad pedido</th><th>× Kg/L</th><th style={{ width: 80 }} title="Stock a bordo cargado en Vuelta a puerto">Stock a bordo</th><th style={{ width: 100 }}>Pedido</th><th>Total</th><th>Análisis/PAX/día</th></tr></thead>
@@ -990,7 +1145,7 @@ function FormPedido({ pedidoInicial, catalogoInicial, parametros, solicitantes =
       )}
 
       <div className="fixed-action-bar">
-        <div style={{ flex: 1 }}>
+        <div className="fab-info">
           {itemsConPedido.length === 0 ? <span style={{ fontSize: 12, color: "rgba(255,255,255,.5)" }}>Sin ítems seleccionados</span> :
             <div style={{ display: "flex", gap: 16, flexWrap: "wrap" }}>
               {[...new Set(itemsConPedido.map(it => it.categoria))].map(cat => (
@@ -1002,11 +1157,12 @@ function FormPedido({ pedidoInicial, catalogoInicial, parametros, solicitantes =
             </div>
           }
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
-          <div style={{ fontSize: 13, fontWeight: 700, color: "#fff", fontFamily: "var(--mono)" }}>{itemsConPedido.length} ítem{itemsConPedido.length !== 1 ? "s" : ""}</div>
-          <button className="btn btn-ghost" onClick={() => setStep(1)} style={{ color: "rgba(255,255,255,.7)", borderColor: "rgba(255,255,255,.2)" }}>← Volver</button>
-          <button className="btn" onClick={() => handleGuardar("borrador")} disabled={saving} style={{ background: "rgba(255,255,255,.15)", color: "#fff", borderColor: "rgba(255,255,255,.2)" }}>Guardar borrador</button>
-          <button className="btn btn-success" onClick={() => handleGuardar("enviado")} disabled={saving || itemsConPedido.length === 0}>{saving ? "Enviando..." : "✓ Enviar al comprador"}</button>
+        <div className="fab-actions">
+          <span className={`fab-status ${estadoGuardado.clase}`}>{estadoGuardado.texto}</span>
+          <div className="fab-count" style={{ fontSize: 13, fontWeight: 700, color: "#fff", fontFamily: "var(--mono)" }}>{itemsConPedido.length} ítem{itemsConPedido.length !== 1 ? "s" : ""}</div>
+          <button className="btn btn-ghost fab-back" onClick={() => setStep(1)} style={{ background: "transparent", color: "rgba(255,255,255,.9)", borderColor: "rgba(255,255,255,.4)" }}>← Volver</button>
+          <button className="btn fab-save" onClick={() => handleGuardar("borrador")} disabled={!!saving} style={{ background: "rgba(255,255,255,.18)", color: "#fff", borderColor: "rgba(255,255,255,.45)" }}>{saving === "borrador" ? "Guardando..." : "Guardar borrador"}</button>
+          <button className="btn btn-success fab-send" onClick={() => handleGuardar("enviado")} disabled={!!saving || itemsConPedido.length === 0}>{saving === "enviado" ? "Enviando..." : "✓ Enviar al comprador"}</button>
         </div>
       </div>
     </div>
@@ -1014,7 +1170,7 @@ function FormPedido({ pedidoInicial, catalogoInicial, parametros, solicitantes =
 }
 
 //  PAGE: NUEVO PEDIDO 
-function PageNuevo({ notify, onSaved, onCancel }) {
+function PageNuevo({ notify, onSaved, onCancel, borrador, onDirtyChange }) {
   const [catalogo, setCatalogo] = useState([]);
   const [parametros, setParametros] = useState([]);
   const [solicitantes, setSolicitantes] = useState([]);
@@ -1038,7 +1194,24 @@ function PageNuevo({ notify, onSaved, onCancel }) {
       .finally(() => setLoading(false));
   }, [notify]);
   if (loading) return <div className="loading"><span className="spin">◌</span> Cargando catálogo...</div>;
-  return <FormPedido catalogoInicial={catalogo} parametros={parametros} solicitantes={solicitantes} stockVuelta={stockVuelta} onSave={async (cab, items) => { await api.crearPedido(cab, items); onSaved(); }} onCancel={onCancel} notify={notify} />;
+  return (
+    <FormPedido
+      pedidoInicial={borrador}
+      catalogoInicial={catalogo}
+      parametros={parametros}
+      solicitantes={solicitantes}
+      stockVuelta={stockVuelta}
+      onDirtyChange={onDirtyChange}
+      onSave={async (cab, items, pedidoId) => {
+        const guardado = await api.guardarPedido(pedidoId, cab, items);
+        // Solo al ENVIAR se sale del formulario; guardar un borrador deja seguir cargando.
+        if (cab.status === "enviado") { if (onDirtyChange) onDirtyChange(false); onSaved(); }
+        return guardado;
+      }}
+      onCancel={onCancel}
+      notify={notify}
+    />
+  );
 }
 
 //  MODAL: REVISAR PEDIDO 
@@ -2702,7 +2875,7 @@ function PageInbox({ notify, onNeedRefresh, userEmail }) {
 }
 
 //  PAGE: HISTORIAL 
-function PageHistorial({ onNuevo, notify, userEmail }) {
+function PageHistorial({ onNuevo, onContinuar, notify, userEmail }) {
   const [pedidos, setPedidos] = useState([]);
   const [loading, setLoading] = useState(true);
   const [selected, setSelected] = useState(null);
@@ -2735,22 +2908,35 @@ function PageHistorial({ onNuevo, notify, userEmail }) {
     }
   };
 
+  // Los borradores (pedidos guardados que todavía no se enviaron) van primero, para
+  // que sea fácil retomarlos; el resto queda en el orden de siempre (más nuevos arriba).
+  const ordenados = [...pedidos].sort((a, b) => (b.status === "borrador") - (a.status === "borrador"));
+  const nBorradores = pedidos.filter(p => p.status === "borrador").length;
+
   return (
     <div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10, marginBottom: 12 }}>
-        <div style={{ fontSize: 13, color: "var(--muted)" }}>{pedidos.length} pedidos registrados</div>
+        <div style={{ fontSize: 13, color: "var(--muted)" }}>
+          {pedidos.length} pedidos registrados
+          {nBorradores > 0 && <span style={{ color: "var(--warn)", marginLeft: 8 }}>· {nBorradores} borrador{nBorradores !== 1 ? "es" : ""} sin enviar</span>}
+        </div>
         <button className="btn btn-primary btn-sm" onClick={onNuevo}>+ Nuevo pedido</button>
       </div>
       {loading ? <div className="loading"><span className="spin">◌</span></div> :
         pedidos.length === 0 ? <div className="empty-state"><div style={{ fontSize: 28, marginBottom: 8 }}></div>Sin pedidos</div> :
-        pedidos.map(p => {
+        ordenados.map(p => {
           const s = STATUS_PEDIDO[p.status] || { label: p.status, color: "b-gray" };
           const cnt = (p.viveres_pedido_items || []).filter(it => it.cantidad_pedida > 0).length;
-          return <div key={p.id} className="req-row" onClick={() => setSelected(p)}>
+          const esBorrador = p.status === "borrador" && !!onContinuar;
+          return <div key={p.id} className="req-row" onClick={() => esBorrador ? onContinuar(p) : setSelected(p)}>
             <div className="flex-between mb8"><div className="flex-gap"><span className="text-mono" style={{ fontSize: 11, color: "var(--accent)" }}>{fmtDate(p.fecha_pedido)}</span><span className={`badge ${s.color}`}>{s.label}</span></div><span style={{ fontSize: 10, color: "var(--muted)" }}>PL Offshore</span></div>
             <div className="req-title">{p.base_buque} — {p.pax} PAX × {p.dias} días</div>
             <div className="req-meta"><span>{p.solicitado_por}</span><span>·</span><span>{cnt} ítems</span>{p.fecha_necesaria && <><span>·</span><span style={{ color: "var(--warn)" }}>Nec: {fmtDate(p.fecha_necesaria)}</span></>}</div>
+            {esBorrador && <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 6 }}>Borrador: el comprador todavía no lo ve. Tocá para seguir cargando.</div>}
             <div className="req-row-actions" onClick={e => e.stopPropagation()}>
+              {esBorrador && (
+                <button className="btn btn-primary btn-sm" onClick={() => onContinuar(p)}>Continuar cargando</button>
+              )}
               <button
                 className="btn btn-danger btn-sm"
                 onClick={e => handleEliminar(e, p)}
@@ -3617,7 +3803,8 @@ function PageDashboard() {
 
   useEffect(() => {
     Promise.all([api.getPedidos({}), api.getParametros()])
-      .then(([ped, par]) => { setPedidos(ped); setParametros(par); })
+      // Los borradores (pedidos todavía a medio cargar por los barcos) no cuentan en los KPIs.
+      .then(([ped, par]) => { setPedidos(ped.filter(p => p.status !== "borrador")); setParametros(par); })
       .finally(() => setLoading(false));
   }, []);
 
@@ -3776,7 +3963,7 @@ function PagePivot() {
   const [modoSel, setModoSel] = useState(false); // false = todos los pedidos filtrados
 
   useEffect(() => {
-    api.getPedidos({}).then(d => { setPedidos(d); setLoading(false); }).catch(e => { setError(e.message); setLoading(false); });
+    api.getPedidos({}).then(d => { setPedidos(d.filter(p => p.status !== "borrador")); setLoading(false); }).catch(e => { setError(e.message); setLoading(false); });
   }, []);
 
   const pedidosBase = useMemo(() => pedidos.filter(p => {
@@ -4160,7 +4347,7 @@ function PageControlRacion() {
   const [modoSel, setModoSel] = useState(false); // false = todos los pedidos filtrados
 
   useEffect(() => {
-    api.getPedidos({}).then(d => { setPedidos(d); setLoading(false); }).catch(e => { setError(e.message); setLoading(false); });
+    api.getPedidos({}).then(d => { setPedidos(d.filter(p => p.status !== "borrador")); setLoading(false); }).catch(e => { setError(e.message); setLoading(false); });
   }, []);
   useEffect(() => {
     api.getParametros().then(setParametros).catch(e => console.error("No se pudieron cargar los parámetros de ración:", e.message));
@@ -4572,7 +4759,7 @@ function FormPedidoOficina({ catalogoInicial, onSave, onCancel, notify }) {
         <span style={{ marginLeft: "auto", fontFamily: "var(--mono)", fontSize: 11, color: "var(--muted)" }}>{itemsFiltrados.length} visibles</span>
       </div>
 
-      <div className="card" style={{ padding: 0, overflow: "hidden", marginBottom: 90 }}>
+      <div className="card has-fab" style={{ padding: 0, overflow: "hidden" }}>
         <div className="table-wrap">
           <table className="tracker-table">
             <thead><tr><th>Categoría</th><th>Descripción</th><th>Unidad</th><th style={{ width: 110 }}>Cantidad</th></tr></thead>
@@ -4597,16 +4784,16 @@ function FormPedidoOficina({ catalogoInicial, onSave, onCancel, notify }) {
       </div>
 
       <div className="fixed-action-bar">
-        <div style={{ flex: 1 }}>
+        <div className="fab-info">
           {itemsConPedido.length === 0
             ? <span style={{ fontSize: 12, color: "rgba(255,255,255,.5)" }}>Sin ítems seleccionados</span>
             : <span style={{ fontSize: 12, color: "rgba(255,255,255,.7)" }}>{itemsConPedido.length} ítem{itemsConPedido.length !== 1 ? "s" : ""} seleccionados</span>
           }
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
-          <button className="btn btn-ghost" onClick={onCancel} style={{ color: "rgba(255,255,255,.7)", borderColor: "rgba(255,255,255,.2)" }}>Cancelar</button>
-          <button className="btn" onClick={() => handleGuardar("borrador")} disabled={saving} style={{ background: "rgba(255,255,255,.15)", color: "#fff", borderColor: "rgba(255,255,255,.2)" }}>Guardar borrador</button>
-          <button className="btn btn-success" onClick={() => handleGuardar("enviado")} disabled={saving || itemsConPedido.length === 0}>{saving ? "Enviando..." : "✓ Enviar al comprador"}</button>
+        <div className="fab-actions">
+          <button className="btn btn-ghost fab-back" onClick={onCancel} style={{ background: "transparent", color: "rgba(255,255,255,.9)", borderColor: "rgba(255,255,255,.4)" }}>Cancelar</button>
+          <button className="btn fab-save" onClick={() => handleGuardar("borrador")} disabled={saving} style={{ background: "rgba(255,255,255,.18)", color: "#fff", borderColor: "rgba(255,255,255,.45)" }}>Guardar borrador</button>
+          <button className="btn btn-success fab-send" onClick={() => handleGuardar("enviado")} disabled={saving || itemsConPedido.length === 0}>{saving ? "Enviando..." : "✓ Enviar al comprador"}</button>
         </div>
       </div>
     </div>
@@ -5210,7 +5397,20 @@ function PageTrackerOficina({ notify }) {
 
 function ViveresApp({ session }) {
   const userEmail = session?.user?.email || "";
-  const [page, setPage] = useState("inbox");
+  const [page, setPageRaw] = useState("inbox");
+  // Borrador de pedido que se está retomando desde Historial (null = pedido nuevo en blanco).
+  const [borradorEditando, setBorradorEditando] = useState(null);
+  // Lo mantiene el formulario de Nuevo pedido: true si tiene cambios sin guardar.
+  const nuevoSucioRef = useRef(false);
+  const setNuevoSucio = useCallback(d => { nuevoSucioRef.current = d; }, []);
+  // Todas las navegaciones pasan por acá: si hay un pedido a medio cargar sin guardar,
+  // se avisa antes de salir (si no, al tocar otro menú se perdía todo lo cargado).
+  const setPage = useCallback((p) => {
+    if (page === "nuevo" && p !== "nuevo" && nuevoSucioRef.current
+        && !window.confirm("Tenés un pedido con cambios sin guardar. ¿Salir igual y perderlos?\n\nSi cancelás podés tocar \"Guardar borrador\" para no perder lo cargado.")) return;
+    setPageRaw(p);
+  }, [page]);
+  useEffect(() => { if (page !== "nuevo") setBorradorEditando(null); }, [page]);
   const [notif, setNotif] = useState(null);
   const [inboxCount, setInboxCount] = useState(0);
   const [inboxOficinaCount, setInboxOficinaCount] = useState(0);
@@ -5395,8 +5595,8 @@ function ViveresApp({ session }) {
 
           <div className="content">
             {page === "inbox"     && <PageInbox notify={notify} onNeedRefresh={loadCounts} userEmail={userEmail} />}
-            {page === "nuevo"     && <PageNuevo notify={notify} onSaved={() => { setPage("historial"); loadCounts(); }} onCancel={() => setPage("historial")} />}
-            {page === "historial" && <PageHistorial onNuevo={() => setPage("nuevo")} notify={notify} userEmail={userEmail} />}
+            {page === "nuevo"     && <PageNuevo key={borradorEditando?.id || "nuevo"} borrador={borradorEditando} onDirtyChange={setNuevoSucio} notify={notify} onSaved={() => { setBorradorEditando(null); setPage("historial"); loadCounts(); }} onCancel={() => { nuevoSucioRef.current = false; setBorradorEditando(null); setPage("historial"); }} />}
+            {page === "historial" && <PageHistorial onNuevo={() => { setBorradorEditando(null); setPage("nuevo"); }} onContinuar={p => { setBorradorEditando(p); setPage("nuevo"); }} notify={notify} userEmail={userEmail} />}
             {page === "tracker"   && <PageTracker notify={notify} />}
             {page === "stock" && <PageStock notify={notify} userEmail={userEmail} />}
             {page === "catalogo"  && <PageCatalogo notify={notify} />}
